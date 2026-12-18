@@ -134,13 +134,20 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
 
             this.startSpinner(this.translate.instant(_('Connecting')))
 
+            // Tab close during auth must destroy the session: willDestroy$ aborts ssh-sk-helper.
+            // Drop it once start() finishes so a later close goes through the shell refcount.
+            const connecting = session
+            const onTabClose = this.destroyed$.subscribe(() => {
+                connecting.destroy()
+            })
             try {
-                await session.start()
+                await connecting.start()
             } finally {
+                onTabClose.unsubscribe()
                 this.stopSpinner()
             }
 
-            this.sshMultiplexer.addSession(session)
+            this.sshMultiplexer.addSession(connecting)
         }
 
         return session
@@ -173,16 +180,31 @@ export class SSHTabComponent extends ConnectableTerminalTabComponent<SSHProfile>
 
     async initializeSession (): Promise<void> {
         await super.initializeSession()
+        // A close during the first attempt must not start a second connection.
+        let closed = false
+        const onTabClose = this.destroyed$.subscribe(() => {
+            closed = true
+        })
         try {
-            await this.initializeSessionMaybeMultiplex(true)
-        } catch {
             try {
-                await this.initializeSessionMaybeMultiplex(false)
-            } catch (e) {
-                console.error('SSH session initialization failed', e)
-                this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
-                return
+                await this.initializeSessionMaybeMultiplex(true)
+            } catch {
+                if (closed) {
+                    return
+                }
+                try {
+                    await this.initializeSessionMaybeMultiplex(false)
+                } catch (e) {
+                    if (closed) {
+                        return
+                    }
+                    console.error('SSH session initialization failed', e)
+                    this.write(colors.black.bgRed(' X ') + ' ' + colors.red(e.message) + '\r\n')
+                    return
+                }
             }
+        } finally {
+            onTabClose.unsubscribe()
         }
     }
 

@@ -1707,10 +1707,9 @@ readable-stream@^3.1.1, readable-stream@^3.4.0:
     string_decoder "^1.1.1"
     util-deprecate "^1.0.1"
 
-russh@0.1.38:
-  version "0.1.38"
-  resolved "https://registry.yarnpkg.com/russh/-/russh-0.1.38.tgz#174d6dd9fe271885dc349eb734e1b72d97826d78"
-  integrity sha512-vYT03vTTFTQMeGTTnXb5ZvYUBoJKct6UjiKZ3EOgwubWRHkQpXjbzumvtSuEDKfckZp3YSwtBNAEgmtsa+TYsA==
+"russh@git+https://github.com/Aram1d/russh-napi.git#e0b1b50c5592cea0c5d538db5531c89570fdd595":
+  version "0.1.39"
+  resolved "git+https://github.com/Aram1d/russh-napi.git#e0b1b50c5592cea0c5d538db5531c89570fdd595"
   dependencies:
     "@napi-rs/cli" "^2.18.3"
 

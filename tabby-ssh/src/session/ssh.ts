@@ -21,6 +21,8 @@ import { requestShellPTY, SSHShellChannelOptions } from './shellChannel'
 import * as russh from 'russh'
 import { selectNextAuthMethod, updateAuthPlanAfterFailure } from './authMethodSelection'
 import { bridgeSocketToChannel } from './socketChannel'
+import { createSignCallback, loadSkStub } from './securityKey'
+import { OpenSshHelperDevice } from './skHelperDevice'
 
 const WINDOWS_OPENSSH_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent'
 
@@ -490,6 +492,10 @@ export class SSHSession {
         await this.populateStoredPasswordsForResolvedUsername()
 
         const authenticatedClient = await this.handleAuth()
+        // The session was destroyed during authentication, for example because the tab closed.
+        if (this.destroyed) {
+            throw new Error('Session closed')
+        }
         if (authenticatedClient) {
             this.ssh = authenticatedClient
         } else {
@@ -695,7 +701,8 @@ export class SSHSession {
         while (true) {
             const method = selectNextAuthMethod(remainingMethods, methodsLeft, sshAuthTypeForMethod)
 
-            if (this.previouslyDisconnected || !method) {
+            // A destroyed session must not go on to prompt for the next method
+            if (this.previouslyDisconnected || this.destroyed || !method) {
                 return null
             }
 
@@ -738,6 +745,24 @@ export class SSHSession {
                 }
             }
             if (method.type === 'publickey') {
+                let securityKey: russh.SecurityKey|null = null
+                try {
+                    securityKey = await this.loadSecurityKey(method.contents)
+                } catch (e) {
+                    // It is a security key but stays locked: the ordinary key path could not use it either
+                    this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` Failed to load security key ${method.name}: ${e}`)
+                    continue
+                }
+                if (securityKey) {
+                    const result = await this.authenticateWithSecurityKey(securityKey, method.name)
+                    if (result instanceof russh.AuthenticatedSSHClient) {
+                        return result
+                    }
+                    if (result) {
+                        updateAuthPlan(result)
+                    }
+                    continue
+                }
                 try {
                     const key = await this.loadPrivateKey(method.name, method.contents)
                     this.emitServiceMessage(`Trying private key: ${method.name}`)
@@ -935,6 +960,77 @@ export class SSHSession {
 
     private setupSocketChannelEvents (channel: russh.Channel, socket: Socket, logPrefix: string): void {
         bridgeSocketToChannel(channel, socket, this.logger, logPrefix, this.willDestroy$)
+    }
+
+    /**
+     * Returns the key if `contents` is an OpenSSH `sk-*` (FIDO2) key stub, asking for its
+     * passphrase if it has one. Returns null for any other key; throws if the stub could
+     * not be unlocked.
+     */
+    private async loadSecurityKey (contents: Buffer): Promise<russh.SecurityKey|null> {
+        const text = contents.toString()
+        // Same id as for ordinary private keys
+        const keyHash = crypto.createHash('sha512').update(text).digest('hex')
+        return loadSkStub({
+            parse: passphrase => russh.SecurityKey.parse(text, passphrase),
+            loadSavedPassphrase: () => this.passwordStorage.loadPrivateKeyPassword(keyHash),
+            savePassphrase: passphrase => this.passwordStorage.savePrivateKeyPassword(keyHash, passphrase),
+            forgetPassphrase: () => this.passwordStorage.deletePrivateKeyPassword(keyHash),
+            promptPassphrase: retry => this.promptSecurityKeySecret(
+                retry ? 'Incorrect passphrase. Security key passphrase' : 'Security key passphrase',
+                true,
+            ),
+        })
+    }
+
+    /**
+     * Authenticates with a FIDO2 key, signing through OpenSSH's `ssh-sk-helper`.
+     * Returns null when authentication could not even be attempted.
+     */
+    private async authenticateWithSecurityKey (key: russh.SecurityKey, name: string): Promise<russh.AuthenticatedSSHClient|russh.AuthFailure|null> {
+        if (!(this.ssh instanceof russh.SSHClient) || !this.authUsername || this.destroyed) {
+            return null
+        }
+        this.emitServiceMessage(`Trying security key: ${name} (${key.publicKey.fingerprint()})`)
+        // Closing the tab stops the helper: the key must not answer for an abandoned connection
+        const abort = new AbortController()
+        const subscription = this.willDestroy$.subscribe(() => abort.abort())
+        const device = new OpenSshHelperDevice(key.publicKey.bytes())
+        const sign = createSignCallback(device, {
+            notifyTouch: () => this.emitServiceMessage(colors.bgBlackBright(' ') + ' Touch your security key to authenticate...'),
+            promptPin: async () => (await this.promptSecurityKeySecret('Security key PIN', false))?.value ?? null,
+        }, abort.signal)
+        try {
+            // russh watches the signal too: it stops waiting even if the device ignores it
+            return await this.ssh.authenticateWithSecurityKey(this.authUsername, key, sign, { signal: abort.signal })
+        } catch (e) {
+            // Nothing to report to a session that was closed in the meantime
+            if (!abort.signal.aborted) {
+                this.logger.warn('Security key authentication failed', e)
+                this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` Security key authentication failed: ${e}`)
+            }
+            return null
+        } finally {
+            subscription.unsubscribe()
+        }
+    }
+
+    /** Asks for a PIN or passphrase. Null if the prompt was dismissed, left empty, or the session went away. */
+    private async promptSecurityKeySecret (prompt: string, showRememberCheckbox: boolean): Promise<{ value: string, remember: boolean }|null> {
+        if (this.destroyed) {
+            return null
+        }
+        const modal = this.ngbModal.open(PromptModalComponent)
+        modal.componentInstance.prompt = prompt
+        modal.componentInstance.password = true
+        modal.componentInstance.showRememberCheckbox = showRememberCheckbox
+        const subscription = this.willDestroy$.subscribe(() => modal.dismiss())
+        try {
+            const result = await modal.result.catch(() => null)
+            return result?.value ? { value: result.value, remember: !!result.remember } : null
+        } finally {
+            subscription.unsubscribe()
+        }
     }
 
     async loadPrivateKey (name: string, privateKeyContents: Buffer): Promise<russh.KeyPair> {

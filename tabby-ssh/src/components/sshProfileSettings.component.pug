@@ -192,6 +192,7 @@ ul.nav-tabs(ngbNav, #nav='ngbNav')
                 button.btn.btn-secondary((click)='addPrivateKey()')
                     i.fas.fa-folder-open
                     span(translate) Add a private key
+                small.form-text.text-muted.d-block.mt-2(translate) FIDO2 security keys: add the id_ed25519_sk or id_ecdsa_sk key file created by ssh-keygen. Signing uses OpenSSH's ssh-sk-helper, no ssh-agent required.
 
     li(ngbNavItem)
         a(ngbNavLink, translate) Ports
